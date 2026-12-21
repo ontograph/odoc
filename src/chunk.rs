@@ -23,6 +23,21 @@ pub struct Chunk {
 
 /// Chunks every section of one document, in document order.
 pub fn chunk_sections(source: &str, sections: &[Section], budget: usize) -> Vec<Chunk> {
+    match chunk_sections_checked(source, sections, budget, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    }) {
+        Ok(chunks) => chunks,
+        Err(never) => match never {},
+    }
+}
+
+/// Stop at the first refused chunk, before expanding the remaining groups.
+pub(crate) fn chunk_sections_checked<E>(
+    source: &str,
+    sections: &[Section],
+    budget: usize,
+    mut admit: impl FnMut(&Chunk) -> Result<(), E>,
+) -> Result<Vec<Chunk>, E> {
     let lines = LineIndex::new(source);
     let mut chunks = Vec::new();
     for section in sections {
@@ -34,7 +49,7 @@ pub fn chunk_sections(source: &str, sections: &[Section], budget: usize) -> Vec<
             }
         }
         for (ordinal, (start, end)) in (0u32..).zip(groups) {
-            chunks.push(Chunk {
+            let chunk = Chunk {
                 id: format!("{}~{ordinal}", section.id),
                 section_id: section.id.clone(),
                 ordinal,
@@ -42,10 +57,12 @@ pub fn chunk_sections(source: &str, sections: &[Section], budget: usize) -> Vec<
                 heading_path: section.heading_path.clone(),
                 span: lines.span(start..end),
                 sha256: sha256_hex(&source.as_bytes()[start..end]),
-            });
+            };
+            admit(&chunk)?;
+            chunks.push(chunk);
         }
     }
-    chunks
+    Ok(chunks)
 }
 
 #[cfg(test)]

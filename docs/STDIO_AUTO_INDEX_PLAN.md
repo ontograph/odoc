@@ -3,7 +3,7 @@
 Date: 2026-11-15
 Revision: 2 (2026-11-15). Revision 2 adds the four PQ tasks from the documentation-quality probe review; the three AI tasks are unchanged.
 Status: Closed (2026-11-15). All seven tasks are DONE. See the [audit](../.memory-bank/audit_session-2026-11-15-stdio-auto-index.md).
-Authority: service ADR `.memory-bank/ADR_ONTODOC_SERVICE.md` (Accepted, revision 20, applied 2026-11-15 by AI-ADR from [ADR_STDIO_AUTO_INDEX.md](ADR_STDIO_AUTO_INDEX.md)) and `AGENTS.md`.
+Authority: [service ADR](../.memory-bank/ADR_ONTODOC_SERVICE.md#opt-in-stdio-index-refresh-implemented) (revision 20, applied 2026-11-15 by AI-ADR from the [historical draft](https://github.com/ontograph/odoc/blob/116967a8954135ae0198a189969f02030808316e/docs/ADR_STDIO_AUTO_INDEX.md)) and `AGENTS.md`.
 Requested by: owner, who selected option D ("refresh while serving") on 2026-11-15, instructed "update adr", and replied "proceed" to the drafted amendment.
 
 ## Goal

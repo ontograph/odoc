@@ -1,9 +1,9 @@
 [package]
 name = "ontodoc"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT"
+license = "AGPL-3.0-only"
 description = "Documentation graph-RAG MCP service with pre-registered retrieval evaluation"
 publish = false
 

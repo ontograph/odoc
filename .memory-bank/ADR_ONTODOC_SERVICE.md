@@ -1,7 +1,13 @@
 # ADR: OntoDoc — Measurable Documentation Graph-RAG MCP Service
 
 Date: 2026-11-08
-Revision: 21 (2026-11-16). Revision 21 accepts two MCP search response changes in item 8, authorized by the owner reply "1 2" on 2026-11-16 to the agent task test report: a tool result whose complete frame would exceed the bound drops `structuredContent` before any text is withheld, and search returns `unmatched_terms`. No ranking, default, threshold, schema or quality claim changes. Implemented by SR-1 in `docs/SEARCH_RESPONSE_PLAN.md`. Revision 20 (2026-11-15). Revision 20 accepts the opt-in stdio index refresh below (`serve --auto-index`), authorized by the owner's selection of option D and the instruction "update adr" on 2026-11-15. It is not implemented and needs an approved plan task. Revision 19 (2026-11-14). Revision 19 accepts the generation graph and document invariants below, authorized by the user's instruction to proceed with `docs/ONTOINDEX_IDEAS_PLAN.md`. OI-1 owns implementation and recovery proof. Revision 18 accepts citation-preserving search text withholding and related omission counts, authorized by the user's instruction to proceed with `docs/DONOR_CANDIDATES_PLAN.md`. Implementation belongs to DC-1; no schema or ranking change follows. Revision 2 added donor ideas
+Revision: 23 (2026-12-20). Owner approved bounded reuse of exact relocation results within one current citation read (B16). SHA limits count actual work; no change to states, source limits, wire format or membership.
+
+Revision: 22 (2026-12-19). The owner approved `verify` as a citation-only exception to item 9. This records the existing wire contract; no added fields, relaxed membership checks or changes to the auto-index preflight.
+
+Revision: 21 (2026-11-16). Revision 21 accepts two MCP search response changes in item 8, authorized by the owner reply "1 2" on 2026-11-16 to the agent task test report: a tool result whose complete frame would exceed the bound drops `structuredContent` before any text is withheld, and search returns `unmatched_terms`. No ranking, default, threshold, schema or quality claim changes. Implemented by SR-1 in `docs/SEARCH_RESPONSE_PLAN.md` and G04 in `docs/GAP_REMEDIATION_PLAN.md` (owner confirmed complete-frame sizing on 2026-12-19).
+
+Revision 20 (2026-11-15). Revision 20 accepts the opt-in stdio index refresh below (`serve --auto-index`), authorized by the owner's selection of option D and the instruction "update adr" on 2026-11-15. Implemented by AI-1 in `docs/STDIO_AUTO_INDEX_PLAN.md`. Revision 19 (2026-11-14). Revision 19 accepts the generation graph and document invariants below, authorized by the user's instruction to proceed with `docs/ONTOINDEX_IDEAS_PLAN.md`. OI-1 owns implementation and recovery proof. Revision 18 accepts citation-preserving search text withholding and related omission counts, authorized by the user's instruction to proceed with `docs/DONOR_CANDIDATES_PLAN.md`. Implementation belongs to DC-1; no schema or ranking change follows. Revision 2 added donor ideas
 (`audit_session-2026-11-08-donor-ideas-review.md`); revision 3 applies the plan
 challenge (`audit_session-2026-11-08-plan-challenge.md`): section-level
 evaluation unit, frozen chunk budget, raw-score abstention, specified PPR, power
@@ -228,7 +234,9 @@ Two predecessors exist:
      measures its own serialized form. CLI pretty-printed output has no new cap.
      Revision 21: every MCP tool result carries its JSON as one text content
      block, and also as `structuredContent` when that complete result fits the
-     bound. Otherwise `structuredContent` is omitted first, and the text then
+     bound, counting the JSON-RPC envelope, escaped ID and one byte for the
+     stdio newline (reserved on HTTP too for parity). Otherwise
+     `structuredContent` is omitted first, and the text then
      follows the rules above; the two copies never differ. Clients that read
      `structuredContent` must fall back to the text block, as the MCP
      specification allows when no `outputSchema` is published.
@@ -248,14 +256,20 @@ Two predecessors exist:
    line_end, sha256}`. Responses are bounded by item count and serialized bytes,
    with explicit `truncated` flags. Indexing is a CLI action (`ontodoc index`),
    never an MCP tool. Revision 20's opt-in stdio refresh adds no tool; see
-   [Opt-In Stdio Index Refresh](#opt-in-stdio-index-refresh-accepted-not-implemented).
-9. **Freshness:** `status` and every response report `fresh` or `stale`. The
+   [Opt-In Stdio Index Refresh](#opt-in-stdio-index-refresh-implemented).
+9. **Freshness:** `status`, `search`, `read` and `related` report freshness.
+   `verify` reports citation states and truncation only, not corpus freshness.
+   Valid bytes can coexist with unrelated edits. On `generation_unavailable`,
+   retrieve a new citation from the active generation before retrying. The
    check compares admitted relative paths and SHA-256 hashes of current file
    bytes with the active manifest on every freshness check. Size or mtime
    equality never substitutes for hashing; changing only mtime is not stale.
    Stale results remain visible but are flagged. `read` serves the indexed
    snapshot; `verify` checks current bytes independently. No mtime cache is
    required by this design; bounded streaming I/O is a separate repair.
+   Skip diagnostics describe the published generation. A change confined to
+   excluded files need not affect freshness or trigger auto-index. Explicit
+   indexing updates the skip list even if admitted files have not changed.
 10. **Citation states:** after exact active-generation membership admission
     below, `verify` compares the cited span with the current file. The result
     is `valid` when the bytes at the span hash match, `moved`
@@ -562,6 +576,14 @@ work, including repeated citations and failed matches. Both byte and call limits
 apply across the batch; a one-byte window must not permit millions of tiny
 hashes outside accounting. Checked offset arithmetic cannot panic/overflow.
 
+Revision 23: check the original span independently, then start relocation with
+a separate SHA. Within this citation's current read only, later offsets may
+reuse earlier relocation results after proving byte-for-byte equality. Count
+each matching offset, including overlapping duplicates. A lookup hint alone
+never establishes equality. Limit proof work to two file lengths of byte-pair
+comparisons per read, with fixed-size scratch space. When no proof is available,
+fall back to precharged SHA; exhaustion refuses the whole batch as before.
+
 Acquire one fail-fast permit **before CURRENT reads, reload, verification,
 freshness or any blocking spawn**. Move it into the actual blocking operation,
 including generation load/rebuild and tool execution. All five handlers use that
@@ -624,9 +646,9 @@ its redirectable ancestors from concurrent untrusted mutation throughout
 publication/cleanup. Corpus-reader containment does
 not claim race-safe publication against a hostile store administrator.
 
-## Opt-In Stdio Index Refresh (Accepted, Not Implemented)
+## Opt-In Stdio Index Refresh (Implemented)
 
-Authority: on 2026-11-15 the owner selected option D ("refresh while serving") from five options for local use, then instructed "update adr". The owner did not choose between the two refresh behaviours offered. This section records the recommended one: the call waits for the rebuild. Changing that choice needs an edit to this section before implementation starts. No code exists, and implementation needs an approved plan task.
+Authority: on 2026-11-15 the owner selected option D ("refresh while serving") from five options for local use, then instructed "update adr". AI-1 implemented synchronous refresh: the call waits for the rebuild.
 
 Purpose: a single local user starts the stdio server in a working folder and queries its Markdown files without running `ontodoc index` by hand.
 
@@ -639,7 +661,7 @@ Purpose: a single local user starts the stdio server in a working folder and que
   2. If the active generation loads and the item 9 freshness check reports it stale, build and publish a new one, then reload.
   3. Otherwise do nothing extra.
 - Build and publication are the existing CLI path (`App::index`, `store::build_rooted`, `Store::publish`) with the same caps, lock and outcome rules. There is no incremental build and no second writer.
-- The call waits for the rebuild and answers from the new generation. Its `fresh` value still comes from the item 9 comparison.
+- The call waits for the rebuild and answers from the new generation. A `fresh` value, where present, comes from item 9. `verify` also runs this preflight but returns only citation results or a typed error.
 - A call makes at most one staleness check before its handler and at most one rebuild. The handler may reuse that check's result only when no rebuild happened.
 - No tool, request field, response field, schema version, ranking input or dependency is added. Generation bytes for a folder equal those of `ontodoc index` on the same folder.
 
@@ -647,7 +669,7 @@ Purpose: a single local user starts the stdio server in a working folder and que
 
 | Case | Result |
 | --- | --- |
-| Rebuild fails and an active generation exists | The call is answered from that generation with `fresh: false` and the existing per-result `stale` flags |
+| Rebuild fails and an active generation exists | Answer from that generation with freshness flags where supported. `verify` still checks current cited bytes without a corpus verdict. |
 | Rebuild fails and no generation exists | The call returns the build's existing typed error |
 | Publication commits with uncertain durability or failed maintenance | The new generation is served; the outcome code goes to stderr |
 | The store lock is held by another publisher | Treated as a failed rebuild; a later call sees whatever that publisher committed |
@@ -678,7 +700,7 @@ A refused or corrupt active generation (revision 19), an unsupported schema, an 
 | Alternative | Disposition |
 | --- | --- |
 | Answer from the stale index and refresh in the background | Rejected: it needs work outside the call's permit, and an agent would read outdated text |
-| File watcher | Rejected: a new dependency or a polling thread, while the per-call item 9 check already sees every change |
+| File watcher | Rejected: a new dependency or a polling thread, while the per-call item 9 check already covers admitted paths and hashes |
 | Overlay index for changed files | Rejected: a second index and a merge step for no stated need |
 | Wrapper script that indexes, then serves | Not selected by the owner; it remains usable and needs no code |
 | Index store outside the corpus folder | Rejected: it changes store location and corpus identity |

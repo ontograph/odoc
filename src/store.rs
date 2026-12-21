@@ -19,12 +19,13 @@
 //! Query-time parameters are not inputs, so they cannot change it.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::mem::MaybeUninit;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, ResolveFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::{self, CHUNK_BUDGET};
@@ -108,13 +109,54 @@ pub enum PublishPhase {
     PruneSync,
 }
 
-struct Publication<F> {
+/// App paths are always relative to its retained corpus. Standalone Store::new
+/// callers retain their existing path semantics (including trusted aliases).
+#[derive(Clone, Copy)]
+struct Anchor<'a>(Option<BorrowedFd<'a>>);
+
+impl<'a> Anchor<'a> {
+    fn fd(self) -> BorrowedFd<'a> {
+        self.0.unwrap_or(rfs::CWD)
+    }
+
+    fn open(self, path: &Path, flags: OFlags) -> Result<File, StoreError> {
+        let flags = flags | OFlags::CLOEXEC;
+        let mode = if flags.contains(OFlags::CREATE) {
+            Mode::from_raw_mode(0o666)
+        } else {
+            Mode::empty()
+        };
+        let fd = match self.0 {
+            Some(root) => rfs::openat2(
+                root,
+                path,
+                flags | OFlags::NOFOLLOW,
+                mode,
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            ),
+            None => rfs::open(path, flags, mode),
+        };
+        fd.map(File::from).map_err(|e| io_err(path)(e.into()))
+    }
+
+    fn kind(self, path: &Path) -> std::io::Result<FileType> {
+        let stat = rfs::statat(self.fd(), path, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(FileType::from_raw_mode(stat.st_mode))
+    }
+
+    fn rename(self, from: &Path, to: &Path) -> Result<(), StoreError> {
+        rfs::renameat(self.fd(), from, self.fd(), to).map_err(|e| io_err(to)(e.into()))
+    }
+}
+
+struct Publication<'a, F> {
+    anchor: Anchor<'a>,
     hook: F,
     phase: PublishPhase,
     probes: usize,
 }
 
-impl<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>> Publication<F> {
+impl<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>> Publication<'_, F> {
     fn step(&mut self, phase: PublishPhase, path: &Path) -> Result<(), StoreError> {
         self.phase = phase;
         (self.hook)(phase, path).map_err(io_err(path))
@@ -122,7 +164,10 @@ impl<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>> Publication<F> {
 
     fn sync(&mut self, phase: PublishPhase, path: &Path) -> Result<(), StoreError> {
         self.step(phase, path)?;
-        sync_dir(path)
+        self.anchor
+            .open(path, OFlags::RDONLY | OFlags::DIRECTORY)?
+            .sync_all()
+            .map_err(io_err(path))
     }
 
     fn write(
@@ -132,7 +177,10 @@ impl<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>> Publication<F> {
         phases: [PublishPhase; 3],
     ) -> Result<(), StoreError> {
         self.step(phases[0], path)?;
-        let mut file = File::create(path).map_err(io_err(path))?;
+        let mut file = self.anchor.open(
+            path,
+            OFlags::CREATE | OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        )?;
         self.step(phases[1], path)?;
         file.write_all(bytes).map_err(io_err(path))?;
         self.step(phases[2], path)?;
@@ -319,6 +367,7 @@ impl Generation {
             .map(|s| ("section", s.id.as_str()))
             .chain(self.chunks.iter().map(|c| ("chunk", c.id.as_str())))
         {
+            check_published_id(id)?;
             if !seen.insert((kind, id)) {
                 return Err(StoreError::Corrupt {
                     id: self.generation_id.clone(),
@@ -445,11 +494,18 @@ pub fn generation_id(
     Ok(sha256_hex(&canonical))
 }
 
-/// Walks, parses, chunks, derives tiers and builds the graph for `root`.
+/// Shared by the writer and read/related request admission.
+pub(crate) const MAX_ID_BYTES: usize = 16 * 1024;
+
+fn check_published_id(id: &str) -> Result<(), StoreError> {
+    check_bytes(id.len(), MAX_ID_BYTES, "published id bytes")
+}
+
 /// Citation heading-vector bounds shared by publication and `verify` admission.
 pub(crate) const MAX_CITATION_HEADINGS: usize = 64;
 pub(crate) const MAX_CITATION_HEADING_BYTES: usize = 16 * 1024;
 
+/// Walks, parses, chunks, derives tiers and builds the graph for `root`.
 pub fn build(root: &Path, config: &IndexConfig) -> Result<Generation, StoreError> {
     build_rooted(&corpus::RootedCorpus::open(root)?, config)
 }
@@ -466,39 +522,51 @@ pub(crate) fn build_rooted(
         },
         &mut corpus::WalkBudget::new(128 * 1024 * 1024, 100_000),
     )?;
-    let parsed: Vec<_> = corpus
-        .files
-        .iter()
-        .map(|f| {
-            let sections = parse::parse_sections(&f.rel_path, &f.text);
-            let chunks = chunk::chunk_sections(&f.text, &sections, config.chunk_budget);
-            (sections, chunks)
-        })
-        .collect();
-    // Every published heading path must fit `verify`'s citation input bound,
-    // so each returned citation can be verified (ADR: 64 headings / 16 KiB).
-    // Sections and the chunks that citations are built from are both checked.
-    for (sections, chunks) in &parsed {
-        let heading_paths = sections
-            .iter()
-            .map(|s| &s.heading_path)
-            .chain(chunks.iter().map(|c| &c.heading_path));
-        for heading_path in heading_paths {
-            let bytes = heading_path.iter().map(String::len).sum::<usize>();
-            if heading_path.len() > MAX_CITATION_HEADINGS || bytes > MAX_CITATION_HEADING_BYTES {
+    let cap = config.max_chunks.min(500_000);
+    let byte_cap = config.max_artifact_bytes.min(MAX_ARTIFACT_BYTES);
+    let mut remaining = byte_cap;
+    let mut chunk_count = 0;
+    let mut parsed = Vec::with_capacity(corpus.files.len());
+    for file in &corpus.files {
+        // Every section has at least one chunk. Count those lower bounds
+        // against the remaining global slots, then charge actual chunks.
+        let mut minimum = chunk_count;
+        let mut admit = |count: &mut usize, id: &str, headings: &[String], extra: &str| {
+            if *count >= cap {
+                return Err(StoreError::CapExceeded {
+                    what: "chunk count",
+                    cap,
+                });
+            }
+            *count += 1;
+            let bytes = headings.iter().map(String::len).sum::<usize>();
+            if headings.len() > MAX_CITATION_HEADINGS || bytes > MAX_CITATION_HEADING_BYTES {
                 return Err(StoreError::CapExceeded {
                     what: "citation heading bytes",
                     cap: MAX_CITATION_HEADING_BYTES,
                 });
             }
-        }
-    }
-    let chunk_count: usize = parsed.iter().map(|(_, c)| c.len()).sum();
-    if chunk_count > config.max_chunks {
-        return Err(StoreError::CapExceeded {
-            what: "chunk count",
-            cap: config.max_chunks,
-        });
+            check_published_id(id)?;
+            // These strings occur verbatim or escaped in every serialized
+            // record. This lower bound cannot reject a fitting artifact;
+            // serialize_artifact still checks the exact complete encoding.
+            let required = id.len() + file.rel_path.len() + bytes + extra.len();
+            remaining = remaining
+                .checked_sub(required)
+                .ok_or(StoreError::CapExceeded {
+                    what: "artifact bytes",
+                    cap: byte_cap,
+                })?;
+            Ok(())
+        };
+        let sections = parse::parse_sections_checked(&file.rel_path, &file.text, |s| {
+            admit(&mut minimum, &s.id, &s.heading_path, &s.anchor)
+        })?;
+        let chunks =
+            chunk::chunk_sections_checked(&file.text, &sections, config.chunk_budget, |c| {
+                admit(&mut chunk_count, &c.id, &c.heading_path, &c.section_id)
+            })?;
+        parsed.push((sections, chunks));
     }
     let inputs: Vec<DocInput<'_>> = corpus
         .files
@@ -726,6 +794,7 @@ fn compare_freshness(generation: &Generation, current: &[FileEntry]) -> Freshnes
 /// A generation store rooted at one directory.
 pub struct Store {
     dir: PathBuf,
+    root: Option<OwnedFd>,
 }
 
 /// Releases at the logical owner's scope even if its descriptor was duplicated.
@@ -739,7 +808,21 @@ impl Drop for IndexLock {
 
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            root: None,
+        }
+    }
+
+    pub(crate) fn for_publication(root: &corpus::RootedCorpus) -> Result<Self, StoreError> {
+        Ok(Self {
+            dir: PathBuf::from(".ontodoc"),
+            root: Some(root.publication_root()?),
+        })
+    }
+
+    fn anchor(&self) -> Anchor<'_> {
+        Anchor(self.root.as_ref().map(AsFd::as_fd))
     }
 
     /// Publishes atomically; `Err` always means CURRENT was not replaced.
@@ -761,6 +844,7 @@ impl Store {
             artifact_bytes: artifact.len(),
         })?;
         let mut publication = Publication {
+            anchor: self.anchor(),
             hook,
             phase: PublishPhase::NamespaceCreate,
             probes: 0,
@@ -777,8 +861,8 @@ impl Store {
         self.remove_temp_dirs(&mut publication)?;
 
         let target = generations.join(id);
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if !metadata.is_dir() => {
+        match self.anchor().kind(&target) {
+            Ok(kind) if kind != FileType::Directory => {
                 return Err(invalid_store("unsafe candidate directory", id));
             }
             Ok(_) => (),
@@ -803,8 +887,9 @@ impl Store {
             ] {
                 let path = target.join(name);
                 publication.step(phase, &path)?;
-                File::open(&path)
-                    .and_then(|file| file.sync_all())
+                self.anchor()
+                    .open(&path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK)?
+                    .sync_all()
                     .map_err(io_err(&path))?;
             }
             publication.sync(PublishPhase::CandidateSync, &target)?;
@@ -815,14 +900,14 @@ impl Store {
                 ("meta.json", MAX_META_BYTES, "metadata bytes"),
                 ("index.json", MAX_ARTIFACT_BYTES, "artifact bytes"),
             ] {
-                match read_store_file(&target.join(name), cap, what) {
+                match self.anchor().read_store_file(&target.join(name), cap, what) {
                     Ok(_) => (),
                     Err(StoreError::Io { source, .. })
                         if source.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
-            let repair = match fs::symlink_metadata(&target) {
+            let repair = match self.anchor().kind(&target) {
                 Ok(_) => {
                     if current.as_deref() == Some(id) {
                         return Err(invalid_store("cannot repair active generation", id));
@@ -835,7 +920,8 @@ impl Store {
             };
             let tmp = self.dir.join(format!("tmp-{id}"));
             publication.step(PublishPhase::CandidateCreate, &tmp)?;
-            fs::create_dir(&tmp).map_err(io_err(&tmp))?;
+            rfs::mkdirat(self.anchor().fd(), &tmp, Mode::from_raw_mode(0o777))
+                .map_err(|e| io_err(&tmp)(e.into()))?;
             publication.write(
                 &tmp.join("index.json"),
                 &artifact,
@@ -868,7 +954,7 @@ impl Store {
                 )?;
             }
             publication.step(PublishPhase::CandidateRename, &target)?;
-            fs::rename(&tmp, &target).map_err(io_err(&target))?;
+            self.anchor().rename(&tmp, &target)?;
             publication.sync(PublishPhase::GenerationsSync, &generations)?;
         }
         let pointer_tmp = self.dir.join("CURRENT.tmp");
@@ -883,7 +969,7 @@ impl Store {
         )?;
         let pointer = self.dir.join("CURRENT");
         publication.step(PublishPhase::CurrentRename, &pointer)?;
-        fs::rename(&pointer_tmp, &pointer).map_err(io_err(&pointer))?;
+        self.anchor().rename(&pointer_tmp, &pointer)?;
         // No fallible return may cross this commit point.
         let mut outcome = PublishOutcome {
             generation_id: id.clone(),
@@ -908,13 +994,19 @@ impl Store {
     /// Id of the active generation, validated before use as a path component.
     pub fn current_id(&self) -> Result<String, StoreError> {
         let pointer = self.dir.join("CURRENT");
-        let bytes = match read_store_file(&pointer, MAX_POINTER_BYTES, "CURRENT bytes") {
-            Ok(bytes) => bytes,
-            Err(StoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StoreError::NoGeneration);
-            }
-            Err(e) => return Err(e),
-        };
+        let bytes =
+            match self
+                .anchor()
+                .read_store_file(&pointer, MAX_POINTER_BYTES, "CURRENT bytes")
+            {
+                Ok(bytes) => bytes,
+                Err(StoreError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Err(StoreError::NoGeneration);
+                }
+                Err(e) => return Err(e),
+            };
         parse_pointer(&bytes)
     }
 
@@ -971,23 +1063,25 @@ impl Store {
         validate_id(id)?;
         let dir = self.dir.join("generations").join(id);
         let meta_path = dir.join("meta.json");
-        let meta_bytes = read_store_file(&meta_path, MAX_META_BYTES, "metadata bytes")?;
+        let meta_bytes =
+            self.anchor()
+                .read_store_file(&meta_path, MAX_META_BYTES, "metadata bytes")?;
         // Preserve metadata parse failure precedence before opening the artifact.
         let meta = parse_meta(id, &meta_bytes)?;
         let index_path = dir.join("index.json");
-        let artifact = read_store_file(&index_path, meta.artifact_bytes, "artifact bytes")?;
+        let artifact =
+            self.anchor()
+                .read_store_file(&index_path, meta.artifact_bytes, "artifact bytes")?;
         verify_captured_artifact(id, &meta_bytes, &artifact)?;
         Ok((artifact, meta_bytes))
     }
 
     fn lock(&self) -> Result<IndexLock, StoreError> {
         let path = self.dir.join("index.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(io_err(&path))?;
+        let file = self.anchor().open(
+            &path,
+            OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        )?;
         match file.try_lock() {
             Ok(()) => Ok(IndexLock(file)),
             Err(fs::TryLockError::WouldBlock) => Err(StoreError::Locked),
@@ -1031,13 +1125,19 @@ impl Store {
     ) -> Result<(), StoreError> {
         let history_path = self.dir.join("HISTORY");
         publication.step(PublishPhase::HistoryRead, &history_path)?;
-        let history = match read_store_file(&history_path, MAX_HISTORY_BYTES, "HISTORY bytes") {
-            Ok(bytes) => bytes,
-            Err(StoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-                Vec::new()
-            }
-            Err(error) => return Err(error),
-        };
+        let history =
+            match self
+                .anchor()
+                .read_store_file(&history_path, MAX_HISTORY_BYTES, "HISTORY bytes")
+            {
+                Ok(bytes) => bytes,
+                Err(StoreError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            };
         let mut ids = parse_history(&history)?;
         ids.retain(|old| old != id);
         ids.push(id.to_string());
@@ -1053,7 +1153,7 @@ impl Store {
             ],
         )?;
         publication.step(PublishPhase::HistoryRename, &history_path)?;
-        fs::rename(&tmp, &history_path).map_err(io_err(&history_path))?;
+        self.anchor().rename(&tmp, &history_path)?;
         publication.sync(PublishPhase::HistorySync, &self.dir)?;
 
         let generations = self.dir.join("generations");
@@ -1078,13 +1178,13 @@ impl Store {
             let mut tmp_name = std::ffi::OsString::from("tmp-");
             tmp_name.push(name);
             let tmp = self.dir.join(tmp_name);
-            match fs::symlink_metadata(&tmp) {
+            match self.anchor().kind(&tmp) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
                 Ok(_) => return Err(invalid_store("prune temp name occupied", "")),
                 Err(error) => return Err(io_err(&tmp)(error)),
             }
             publication.step(PublishPhase::PruneMove, &tmp)?;
-            fs::rename(&path, &tmp).map_err(io_err(&tmp))?;
+            self.anchor().rename(&path, &tmp)?;
             publication.sync(PublishPhase::PruneSync, &generations)?;
             publication.sync(PublishPhase::PruneSync, &self.dir)?;
             remove_owned(
@@ -1151,20 +1251,25 @@ fn ensure_namespace<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>>(
     }
     // Publication trusts administrator-controlled ancestors (including host
     // aliases such as /tmp), but its own store/generations must be real dirs.
+    let anchor = publication.anchor;
     let metadata = if owned {
-        fs::symlink_metadata(path)
+        anchor.kind(path)
     } else {
-        fs::metadata(path)
+        rfs::statat(anchor.fd(), path, AtFlags::empty())
+            .map(|s| FileType::from_raw_mode(s.st_mode))
+            .map_err(std::io::Error::from)
     };
     match metadata {
-        Ok(metadata) if metadata.is_dir() => (),
+        Ok(FileType::Directory) => (),
         Ok(_) => return Err(invalid_store("unsafe store directory", "")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             publication.step(PublishPhase::NamespaceCreate, path)?;
-            match fs::create_dir(path) {
+            match rfs::mkdirat(anchor.fd(), path, Mode::from_raw_mode(0o777))
+                .map_err(std::io::Error::from)
+            {
                 Ok(()) => (),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if !fs::symlink_metadata(path).map_err(io_err(path))?.is_dir() {
+                    if anchor.kind(path).map_err(io_err(path))? != FileType::Directory {
                         return Err(invalid_store("unsafe store directory", ""));
                     }
                 }
@@ -1184,13 +1289,10 @@ fn directory_names<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>>(
     path: &Path,
     publication: &mut Publication<F>,
 ) -> Result<Vec<String>, StoreError> {
-    use rustix::fs::{Mode, OFlags, RawDir};
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|error| io_err(path)(error.into()))?;
+    use rustix::fs::RawDir;
+    let fd = publication
+        .anchor
+        .open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW)?;
     let mut buffer = [MaybeUninit::uninit(); 4096];
     let mut entries = RawDir::new(fd, &mut buffer);
     let mut names = Vec::new();
@@ -1226,15 +1328,17 @@ fn owned_directory<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>>(
     incomplete: bool,
     publication: &mut Publication<F>,
 ) -> Result<Vec<String>, StoreError> {
-    if !fs::symlink_metadata(path).map_err(io_err(path))?.is_dir() {
+    if publication.anchor.kind(path).map_err(io_err(path))? != FileType::Directory {
         return Err(invalid_store("cleanup target is not a real directory", ""));
     }
     let names = directory_names(path, publication)?;
     for name in &names {
         if !matches!(name.as_str(), "index.json" | "meta.json")
-            || !fs::symlink_metadata(path.join(name))
+            || publication
+                .anchor
+                .kind(&path.join(name))
                 .map_err(io_err(path))?
-                .is_file()
+                != FileType::RegularFile
         {
             return Err(invalid_store("unexpected cleanup contents", ""));
         }
@@ -1254,10 +1358,12 @@ fn remove_owned<F: FnMut(PublishPhase, &Path) -> std::io::Result<()>>(
     for name in files {
         let file = path.join(name);
         publication.step(phases[0], &file)?;
-        fs::remove_file(&file).map_err(io_err(&file))?;
+        rfs::unlinkat(publication.anchor.fd(), &file, AtFlags::empty())
+            .map_err(|e| io_err(&file)(e.into()))?;
     }
     publication.step(phases[1], path)?;
-    fs::remove_dir(path).map_err(io_err(path))?;
+    rfs::unlinkat(publication.anchor.fd(), path, AtFlags::REMOVEDIR)
+        .map_err(|e| io_err(path)(e.into()))?;
     if let Some(parent) = path.parent() {
         publication.sync(phases[2], parent)?;
     }
@@ -1310,25 +1416,31 @@ fn check_bytes(len: usize, cap: usize, what: &'static str) -> Result<(), StoreEr
 }
 
 /// Linux final-component protection only; ancestors remain SAFETY-0/OD-3.4.
+#[cfg(test)]
 fn read_store_file(path: &Path, cap: usize, what: &'static str) -> Result<Vec<u8>, StoreError> {
-    const O_NOFOLLOW: i32 = 0o400000;
-    const O_NONBLOCK: i32 = 0o4000;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)
-        .map_err(io_err(path))?;
-    let meta = file.metadata().map_err(io_err(path))?;
-    if !meta.is_file() {
-        return Err(io_err(path)(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "store input is not a regular file",
-        )));
+    Anchor(None).read_store_file(path, cap, what)
+}
+
+impl Anchor<'_> {
+    fn read_store_file(
+        self,
+        path: &Path,
+        cap: usize,
+        what: &'static str,
+    ) -> Result<Vec<u8>, StoreError> {
+        let file = self.open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK)?;
+        let meta = file.metadata().map_err(io_err(path))?;
+        if !meta.is_file() {
+            return Err(io_err(path)(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "store input is not a regular file",
+            )));
+        }
+        if meta.len() > cap as u64 {
+            return Err(StoreError::CapExceeded { what, cap });
+        }
+        read_capped(file, path, cap, what)
     }
-    if meta.len() > cap as u64 {
-        return Err(StoreError::CapExceeded { what, cap });
-    }
-    read_capped(file, path, cap, what)
 }
 
 fn read_capped(
@@ -1591,12 +1703,6 @@ fn preflight_collections(
     })
 }
 
-fn sync_dir(path: &Path) -> Result<(), StoreError> {
-    File::open(path)
-        .and_then(|d| d.sync_all())
-        .map_err(io_err(path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1612,6 +1718,70 @@ mod tests {
 
     fn store_of(root: &Path) -> Store {
         Store::new(root.join(".ontodoc"))
+    }
+
+    #[test]
+    fn publication_root_survives_swaps_during_commit_and_maintenance() {
+        for at in [
+            PublishPhase::CandidateCreate,
+            PublishPhase::CurrentRename,
+            PublishPhase::PruneMove,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("docs");
+            let moved = tmp.path().join("moved");
+            let other = tmp.path().join("other");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("a.md"), "# Other\n\nreplacement").unwrap();
+            let replacement = build(&other, &IndexConfig::default()).unwrap();
+            store_of(&other).publish(&replacement).unwrap();
+            let history = fs::read(other.join(".ontodoc/HISTORY")).unwrap();
+            let reader = corpus::RootedCorpus::open(&root).unwrap();
+            let store = Store::for_publication(&reader).unwrap();
+            let mut ids = Vec::new();
+            for i in 0..=KEEP_OLD {
+                fs::write(root.join("a.md"), format!("# Old {i}\n")).unwrap();
+                let g = build_rooted(&reader, &IndexConfig::default()).unwrap();
+                store.publish(&g).unwrap();
+                ids.push(g.generation_id);
+            }
+            fs::write(root.join("a.md"), "# Updated\n").unwrap();
+            let next = build_rooted(&reader, &IndexConfig::default()).unwrap();
+            let mut swapped = false;
+            let outcome = store
+                .publish_inner(&next, |phase, _| {
+                    if phase == at && !swapped {
+                        fs::rename(&root, &moved)?;
+                        fs::rename(&other, &root)?;
+                        swapped = true;
+                        assert!(matches!(store_of(&moved).lock(), Err(StoreError::Locked)));
+                        drop(store_of(&root).lock().unwrap());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(swapped);
+            assert_eq!(outcome.maintenance, Maintenance::Complete);
+            assert_eq!(store_of(&moved).load().unwrap(), next);
+            assert_eq!(store_of(&root).load().unwrap(), replacement);
+            assert_eq!(fs::read(root.join(".ontodoc/HISTORY")).unwrap(), history);
+            ids.push(next.generation_id.clone());
+            assert_eq!(
+                fs::read_to_string(moved.join(".ontodoc/HISTORY")).unwrap(),
+                format!("{}\n", ids[1..].join("\n"))
+            );
+            for (dir, expected) in [
+                (&root, std::slice::from_ref(&replacement.generation_id)),
+                (&moved, &ids[1..]),
+            ] {
+                let entries = fs::read_dir(dir.join(".ontodoc/generations")).unwrap();
+                let names: HashSet<_> = entries
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                assert_eq!(names, expected.iter().cloned().collect::<HashSet<_>>());
+            }
+        }
     }
 
     // A separate libtest process acquires the lock itself. No inherited-lock
@@ -1956,8 +2126,9 @@ mod tests {
 
     fn cleanup_budget(
         probes: usize,
-    ) -> Publication<impl FnMut(PublishPhase, &Path) -> std::io::Result<()>> {
+    ) -> Publication<'static, impl FnMut(PublishPhase, &Path) -> std::io::Result<()>> {
         Publication {
+            anchor: Anchor(None),
             hook: |_, _: &Path| Ok(()),
             phase: PublishPhase::TempInventory,
             probes,
@@ -2385,6 +2556,7 @@ mod tests {
         fs::create_dir(&tmp).unwrap();
         let mut calls = 0;
         let mut publication = Publication {
+            anchor: Anchor(None),
             hook: |_, _: &Path| {
                 calls += 1;
                 if calls == 3 {
@@ -3146,8 +3318,65 @@ mod tests {
     }
 
     #[test]
+    fn published_id_checks_complete_utf8_bytes_and_preserves_current() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = format!("{}/a.md", "p".repeat(200));
+        let file = root.join(&path);
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        let store = store_of(root);
+        // Empty parent, nested repeated slug, multi-byte title, ordinal 10.
+        let prefix = format!("{path}#@empty/");
+        let room = 16 * 1024 - prefix.len() - "-1~10".len();
+        let heading = format!("{}{}", "é".repeat(room / 2), "a".repeat(room % 2));
+        let body = format!("{}\n\n", "b".repeat(1201)).repeat(10);
+        let write = |h: &str| {
+            fs::write(&file, format!("# !!!\n## {h}\n## {h}\n\n{body}")).unwrap();
+        };
+        write(&heading);
+        let good = build(root, &IndexConfig::default()).unwrap();
+        let last = &good.chunks.last().unwrap().id;
+        assert_eq!(last, &format!("{prefix}{heading}-1~10"));
+        assert_eq!(last.len(), 16 * 1024);
+        store.publish(&good).unwrap();
+        write(&format!("{heading}x"));
+        assert!(matches!(
+            build(root, &IndexConfig::default()),
+            Err(StoreError::CapExceeded {
+                what: "published id bytes",
+                ..
+            })
+        ));
+        for section in [true, false] {
+            let mut bad = good.clone();
+            let id = if section {
+                &mut bad.sections[0].id
+            } else {
+                &mut bad.chunks[0].id
+            };
+            *id = "x".repeat(16 * 1024 + 1);
+            let artifact = serde_json::to_vec(&bad).unwrap();
+            assert!(matches!(
+                decode_verified_generation(&good.generation_id, &artifact),
+                Err(StoreError::CapExceeded {
+                    what: "published id bytes",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                store.publish(&bad),
+                Err(StoreError::CapExceeded {
+                    what: "published id bytes",
+                    ..
+                })
+            ));
+            assert_eq!(store.load().unwrap(), good);
+        }
+    }
+
+    #[test]
     fn heading_paths_beyond_the_citation_bound_fail_publication() {
-        // One heading of exactly 16 KiB fits; one byte more refuses the build.
+        // Punctuation keeps the slug short to isolate the citation limit.
         for (len, ok) in [
             (MAX_CITATION_HEADING_BYTES, true),
             (MAX_CITATION_HEADING_BYTES + 1, false),
@@ -3160,7 +3389,7 @@ mod tests {
 
 body
 ",
-                    "x".repeat(len)
+                    "!".repeat(len)
                 ),
             )
             .unwrap();
@@ -3731,6 +3960,67 @@ body
     }
 
     #[test]
+    fn build_expansion_stops_before_graph_and_keeps_prior_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("p".repeat(200));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("a.md");
+        let config = IndexConfig {
+            max_chunks: 8,
+            max_artifact_bytes: 64 * 1024,
+            ..IndexConfig::default()
+        };
+        let store = store_of(root);
+        let block = format!("{}\n\n", "b".repeat(1201));
+        for source in ["# Title\n".repeat(8), block.repeat(8)] {
+            fs::write(&file, source).unwrap();
+            let g = build(root, &config).unwrap();
+            assert_eq!(g.chunks.len(), 8);
+            store.publish(&g).unwrap();
+            assert_eq!(store.load().unwrap(), g);
+        }
+        let before = store.current_id().unwrap();
+        let snapshot = || {
+            let base = store.dir.join("generations").join(&before);
+            [
+                store.dir.join("CURRENT"),
+                store.dir.join("HISTORY"),
+                base.join("index.json"),
+                base.join("meta.json"),
+            ]
+            .map(|path| fs::read(path).unwrap())
+        };
+        let bytes = snapshot();
+        for source in ["# Title\n".repeat(2000), block.repeat(128)] {
+            fs::write(&file, source).unwrap();
+            assert!(matches!(
+                build(root, &config),
+                Err(StoreError::CapExceeded {
+                    what: "chunk count",
+                    cap: 8
+                })
+            ));
+            assert_eq!(snapshot(), bytes);
+        }
+        // Even eight records can exceed the artifact budget through repeated
+        // heading paths and IDs alone, before graph edges and tier text.
+        fs::write(
+            &file,
+            format!("# {}\n{}", "h".repeat(4096), "## Sub\n".repeat(7)),
+        )
+        .unwrap();
+        assert!(matches!(
+            build(root, &config),
+            Err(StoreError::CapExceeded {
+                what: "artifact bytes",
+                cap: 65536
+            })
+        ));
+        assert_eq!(snapshot(), bytes);
+    }
+
+    #[test]
     fn cap_overflow_publishes_nothing() {
         let root = corpus();
         let store = store_of(root.path());
@@ -3753,7 +4043,19 @@ body
             max_artifact_bytes: 64,
             ..IndexConfig::default()
         };
-        let second = build(root.path(), &tiny).unwrap();
+        assert!(matches!(
+            build(root.path(), &tiny),
+            Err(StoreError::CapExceeded {
+                what: "artifact bytes",
+                ..
+            })
+        ));
+        // Independent of the early build bound, direct publication must still
+        // limit the complete serialized artifact.
+        let mut second = build(root.path(), &IndexConfig::default()).unwrap();
+        second.config = tiny;
+        second.generation_id =
+            generation_id(&second.config, &second.files, &second.skipped).unwrap();
         assert!(matches!(
             store.publish(&second),
             Err(StoreError::CapExceeded {

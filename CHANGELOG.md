@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 — release candidate
+
+The standalone package is now AGPL-3.0-only. Previously published MIT releases, the separate Apache 2.0 snapshot and third-party notices are unchanged.
+
+- Bind index publication to the opened corpus directory and reject oversized section and chunk IDs without changing `CURRENT`.
+- Keep complete MCP responses within their byte limit, retaining citations when response text must be omitted. Report `cap_exceeded` when verification exhausts the whole batch's work budget; exact repeated relocation windows can now reuse prior work within the same citation read.
+- Bound index expansion before graph construction. Schema 4 and lexical defaults are unchanged.
+- Check the staged installer copy on the destination filesystem before backing up or replacing the existing binary.
+
+The [post-fix local G10 rerun](.memory-bank/audit_session-2026-12-21-g10-revalidation.md) passed all three synthetic repeats, including the large-file recovery that failed in the first run. No remote deployment or retrieval-quality claim follows.
+
 ## 0.1.2 — 2026-11-17
 
 Published at [`ontograph/odoc`](https://github.com/ontograph/odoc/releases/tag/v0.1.2), following the initial private release. The public package refreshes documentation and adds a checksum-verified `install.sh`; the original build tag and binary bytes are preserved.

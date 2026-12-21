@@ -729,6 +729,60 @@ impl Drop for WireClient {
 }
 
 #[test]
+fn published_id_at_limit_round_trips_over_cli_and_stdio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ontodoc"))
+            .arg("--root")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| -> Value {
+        let result = cli(args);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        serde_json::from_slice(&result.stdout).unwrap()
+    };
+    let heading = "x".repeat(16 * 1024 - "a.md#~0".len());
+    let file = root.join("a.md");
+    fs::write(&file, format!("# {heading}\n\nneedle\n")).unwrap();
+    let current = run(&["index"]);
+    let search = run(&["search", "needle"]);
+    let hit = &search["results"][0];
+    let chunk = hit["chunk_id"].as_str().unwrap();
+    assert_eq!(chunk.len(), 16 * 1024);
+    let mut client = WireClient::new(root);
+    client.init();
+    for id in [hit["section_id"].as_str().unwrap(), chunk] {
+        let read = run(&["read", id]);
+        assert_eq!(read["id"], id);
+        assert_eq!(frame_body(&client.call("read", json!({"id": id}))), read);
+        let citation = &read["citation"];
+        let verify = run(&["verify", &citation.to_string()]);
+        assert_eq!(verify["results"][0]["state"], "valid");
+        assert_eq!(
+            frame_body(&client.call("verify", json!({"citations": [citation]}))),
+            verify
+        );
+    }
+    let related = run(&["related", chunk]);
+    assert_eq!(related["chunk_id"], chunk);
+    assert_eq!(
+        frame_body(&client.call("related", json!({"chunk_id": chunk}))),
+        related
+    );
+    client.finish(true);
+    fs::write(&file, format!("# {heading}x\n")).unwrap();
+    let failure = cli(&["index"]);
+    assert!(!failure.status.success());
+    let error: Value = serde_json::from_slice(&failure.stderr).unwrap();
+    assert_eq!(error["error"], "cap_exceeded");
+    assert_eq!(run(&["status"])["generation_id"], current["generation_id"]);
+}
+
+#[test]
 fn complete_wire_frames_bound_escaped_tools_and_recover_after_errors() {
     let dir = fixture();
     let mut text = String::new();

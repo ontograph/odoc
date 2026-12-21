@@ -8,7 +8,7 @@ No retrieval-quality claim follows from anything below.
 
 ## AI-ADR
 
-The five edits in [ADR_STDIO_AUTO_INDEX.md](../docs/ADR_STDIO_AUTO_INDEX.md) were applied by a script that required exactly one match at each site. The ADR header names revision 20. The new section sits immediately before "Folder-Scoped HTTP MCP Architecture". `MEMORY.md` names revision 20 and has 46 lines.
+The five edits in the [historical ADR draft](https://github.com/ontograph/odoc/blob/116967a8954135ae0198a189969f02030808316e/docs/ADR_STDIO_AUTO_INDEX.md) were applied by a script that required exactly one match at each site. The ADR header names revision 20. The new section sits immediately before "Folder-Scoped HTTP MCP Architecture". `MEMORY.md` names revision 20 and has 46 lines.
 
 - `rg -n '[[:blank:]]+$'` on the four files: exit 1, no output.
 - The revision 20 marker search found ADR lines 4, 617 and 822 and `MEMORY.md` line 11: exit 0.

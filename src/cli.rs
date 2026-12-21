@@ -26,7 +26,7 @@ pub const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 pub const MAX_LIST_ITEMS: usize = 100;
 pub(crate) const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_QUERY_BYTES: usize = 4096;
-pub(crate) const MAX_ID_BYTES: usize = 16 * 1024;
+pub(crate) use crate::store::MAX_ID_BYTES;
 /// Provisional fusion weights; the frozen evaluation config replaces them.
 pub const DEFAULT_ALPHA: f64 = 0.3;
 pub const DEFAULT_BETA: f64 = 0.3;
@@ -385,7 +385,11 @@ pub(crate) fn validate_citation_json(value: &serde_json::Value) -> Result<(), Ap
         let mut bytes = 0;
         for heading in headings.iter().filter_map(serde_json::Value::as_str) {
             add_argument_bytes(&mut bytes, heading.len())?;
-            check_input_limit(bytes, MAX_ID_BYTES, "citation heading bytes")?;
+            check_input_limit(
+                bytes,
+                store::MAX_CITATION_HEADING_BYTES,
+                "citation heading bytes",
+            )?;
         }
     }
     for field in ["generation_id", "sha256"] {
@@ -845,8 +849,9 @@ impl App {
     }
 
     pub fn index(&self) -> Result<IndexReport, AppError> {
-        let g = store::build_rooted(self.rooted()?, &IndexConfig::default())?;
-        let outcome = self.store.publish(&g)?;
+        let root = self.rooted()?;
+        let g = store::build_rooted(root, &IndexConfig::default())?;
+        let outcome = Store::for_publication(root)?.publish(&g)?;
         Ok(IndexReport::published(&g, outcome))
     }
 
@@ -2023,6 +2028,29 @@ mod tests {
             assert_eq!(
                 parse_citations(&oversized.to_string()).unwrap_err().kind(),
                 "cap_exceeded"
+            );
+        }
+    }
+
+    #[test]
+    fn publication_root_explicit_index_never_creates_store_in_replacement() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("docs");
+        let moved = parent.path().join("moved");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.md"), "# Original\n").unwrap();
+        let app = App::new(&root);
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        for text in ["alpha", "beta"] {
+            std::fs::write(moved.join("a.md"), text).unwrap();
+            let report = app.index().unwrap();
+            assert!(!root.join(".ontodoc").exists());
+            let fresh = App::new(&moved);
+            assert_eq!(fresh.current_id().unwrap(), report.generation_id);
+            assert_eq!(
+                fresh.load_index().unwrap().generation.documents[0].text,
+                text
             );
         }
     }

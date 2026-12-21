@@ -81,6 +81,18 @@ struct Block {
 
 /// Splits `source` into sections in document order.
 pub fn parse_sections(rel_path: &str, source: &str) -> Vec<Section> {
+    match parse_sections_checked(rel_path, source, |_| Ok::<_, std::convert::Infallible>(())) {
+        Ok(sections) => sections,
+        Err(never) => match never {},
+    }
+}
+
+/// Admit each new identity before expanding more sections or hashing extents.
+pub(crate) fn parse_sections_checked<E>(
+    rel_path: &str,
+    source: &str,
+    mut admit: impl FnMut(&Section) -> Result<(), E>,
+) -> Result<Vec<Section>, E> {
     let blocks = top_level_blocks(source);
     let lines = LineIndex::new(source);
     let mut slugger = Slugger::default();
@@ -99,7 +111,7 @@ pub fn parse_sections(rel_path: &str, source: &str) -> Vec<Section> {
                     .iter()
                     .map(|(_, _, s)| if s.is_empty() { "@empty" } else { s.as_str() })
                     .collect();
-                sections.push(Section {
+                let section = Section {
                     id: format!("{rel_path}#{}", slug_path.join("/")),
                     rel_path: rel_path.to_string(),
                     heading_path: stack.iter().map(|(_, t, _)| t.clone()).collect(),
@@ -108,20 +120,26 @@ pub fn parse_sections(rel_path: &str, source: &str) -> Vec<Section> {
                     span: lines.span(block.range.clone()),
                     sha256: String::new(),
                     blocks: vec![block.range],
-                });
+                };
+                admit(&section)?;
+                sections.push(section);
             }
             None => match sections.last_mut() {
                 Some(section) => section.blocks.push(block.range),
-                None => sections.push(Section {
-                    id: format!("{rel_path}#"),
-                    rel_path: rel_path.to_string(),
-                    heading_path: Vec::new(),
-                    level: 0,
-                    anchor: String::new(),
-                    span: lines.span(block.range.clone()),
-                    sha256: String::new(),
-                    blocks: vec![block.range],
-                }),
+                None => {
+                    let section = Section {
+                        id: format!("{rel_path}#"),
+                        rel_path: rel_path.to_string(),
+                        heading_path: Vec::new(),
+                        level: 0,
+                        anchor: String::new(),
+                        span: lines.span(block.range.clone()),
+                        sha256: String::new(),
+                        blocks: vec![block.range],
+                    };
+                    admit(&section)?;
+                    sections.push(section);
+                }
             },
         }
     }
@@ -145,7 +163,7 @@ pub fn parse_sections(rel_path: &str, source: &str) -> Vec<Section> {
         sections[i].sha256 = sha256_hex(&source.as_bytes()[span.byte_start..span.byte_end]);
         sections[i].span = span;
     }
-    sections
+    Ok(sections)
 }
 
 /// Markdown extensions shared by every parser pass, so block structure and

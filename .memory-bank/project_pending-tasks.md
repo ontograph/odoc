@@ -5,7 +5,13 @@ type: project
 
 # Pending Tasks
 
-The [public distribution task](../docs/PUBLIC_RELEASE_PLAN.md) is complete: source/main, 0.1.2 release, README and GitHub installer are published at `ontograph/odoc`. Both anonymous install forms and CLI/five-tool smoke passed. No public-distribution task remains; [audit](audit_session-2026-11-17-public-release.md).
+2026-12-20: Typed-verifier checks and [local 0.2.0 refresh](audit_session-2026-12-20-followups.md#offline-refresh) done. No distribution or live installation.
+
+2026-12-20 local follow-ups: L1, JSON checker and B16 exact reuse done. [Recovery evidence](audit_session-2026-12-20-followups.md) does not replace the G10 series.
+
+2026-12-21: The [gap tracker](../docs/GAP_REMEDIATION_PLAN.md) has 16 DONE, 2 decision holds. G14 deferred, G16 parked. The [post-fix G10 rerun](audit_session-2026-12-21-g10-revalidation.md) passed; the original failure is preserved. GR-5 still needs separate approval. The owner requested 0.2.0 publication; the [release recipe](../docs/RELEASE_0.2.0_PLAN.md) still requires a clean release commit and matching package, authenticated receipt, and confirmed private reporting channel. No evaluation payloads, remote deployment or model downloads. Earlier release decisions below are historical.
+
+The [historical 0.1.2 distribution task](../docs/PUBLIC_RELEASE_PLAN.md) is complete: the 0.1.2 release, README and GitHub installer were published at `ontograph/odoc`. Both anonymous install forms and CLI/five-tool smoke passed; see the [0.1.2 audit](audit_session-2026-11-17-public-release.md).
 
 Updated: 2026-11-17. The [0.1.2 release](../docs/RELEASE_0.1.2_PLAN.md) is complete:
 commit `8e94a3d`, annotated tag `v0.1.2`, private `er77/ontodoc` GitHub release,
@@ -13,7 +19,7 @@ verified download and default local install. No release work remains in the
 authorized scope; [audit](audit_session-2026-11-17-release-012.md). Publication
 blockers below describe the historical 0.1.0 candidate. The subsequent owner instruction selects the public destination above.
 
-The [refactoring plan](../docs/REFACTORING_PLAN.md) is closed with 5 DONE: research-document corrections, `section_ranking` removal and the pinned `eval misses` move. [Audit](audit_session-2026-11-15-refactoring.md) records commands and limits. No ranking, schema or default changed.
+The [refactoring plan](../docs/REFACTORING_PLAN.md) is closed with 7 DONE: revision 2's five tasks plus RF-5 and RF-CLOSE2 in revision 3. [Audit](audit_session-2026-11-15-refactoring.md) records commands and limits. No ranking, schema or default changed.
 
 [OntoIndex ideas](../docs/ONTOINDEX_IDEAS_PLAN.md) has no remaining tasks in the authorized scope. ADR19 refusal/recovery, calibrated census, capacity measurement and documentation are complete; [evidence](audit_session-2026-11-14-ontoindex-ideas.md) records validation. Additional load cost, new link-resolution rules and a capacity acceptance target remain deferred; release and evaluation gates are unchanged.
 

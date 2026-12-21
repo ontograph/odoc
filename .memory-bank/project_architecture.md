@@ -51,6 +51,8 @@ corpus identity because generation/section IDs can coincide across stores.
 Extend existing owners: `src/mcp.rs` owns endpoint/session routing and per-corpus
 server reuse; `src/cli.rs` owns configured roots and trusted per-folder indexing;
 `src/store.rs` owns each independent `.ontodoc/` database and atomic publication.
+G12: `build_rooted` admits each section and chunk via checked parser/chunker callbacks before graph construction. It enforces collection, ID and heading bounds and charges repeated record strings against the artifact budget; serialization still enforces the complete byte cap.
+G01: `App::index` binds `Store::for_publication` to a descriptor opened from the retained `RootedCorpus`, not the original pathname. Both explicit indexing and opt-in stdio refresh use this same writer for namespace setup, lock, publication and maintenance, even after the corpus is renamed. Standalone `Store::new` remains a trusted path API.
 Keep the five tools, stdio support and retrieval algorithms. HTTP-2
 (2026-11-11, ADR revision 10) adds `src/http.rs`: loopback-only hyper http1
 accept loop → `Router` (connection and in-flight caps, Origin 403, exact
@@ -118,6 +120,9 @@ Mention incidence is source-only: `code:<text>` targets belong to unresolved cod
     canonicalizes/sorts skip records and includes them in generation identity.
     Verified same-ID reuse requires identical index/meta bytes, otherwise
     refusal preserves the target/pointer/history. Schema 1 requires reindexing.
+  - ADR22: `App::verify_index` checks active citation membership and current
+    bytes, not global freshness. `App::status` compares admitted hashes and
+    paths and reports snapshot skips. Opt-in stdio preflight applies to both.
   - Current-byte SHA-256 freshness remains unchanged; no mtime cache. Tiers
     remain verbatim fragments with single-LF formatting separators, not generated
     content. No diagnostic fields, provenance or ranking algorithm is added.
@@ -127,8 +132,10 @@ Mention incidence is source-only: `code:<text>` targets belong to unresolved cod
   CLI response truncation is reused for text/structured parity; `src/cli.rs`
   owns shared public error redaction and escaped read bounds. See the
   [OD-3.3 compatibility decision](audit_session-2026-11-10-mcp-wire-bounds.md).
-  ADR revision 21: `structured` keeps text/structured parity only while both
-  copies fit; otherwise it sends the text block alone before shrinking. Search
+  ADR revision 21: `call_tool` passes the native ID via a request-local clone
+  sharing router, permits and corpus. Inside admitted work, `structured`
+  reserves the encoded envelope plus LF on both transports, then tries both
+  copies, text alone, and only then shrinking. Search
   adds `unmatched_terms` from `Bm25::contains`, ignoring scope.
   CORR-1 shares its typed cap error and exact native request-ID admission with HTTP; an unencodable HTTP refusal returns 413 before dispatch. CORR-2 shares fixed-storage sizing in `cli::json_fits`, preserving late serializer errors. CORR-3 uses validated sorted-span binary lookup in graph construction (linear fallback for arbitrary spans) and caches heading paths once per section in tiers. These repairs retain schema/ranking and original measured artifacts; see the [corrected-candidate audit](audit_session-2026-11-13-corrected-candidate.md).
 - ADR revision 7 separates local safety from HTTP exposure. `src/store.rs`
@@ -168,7 +175,10 @@ Mention incidence is source-only: `code:<text>` targets belong to unresolved cod
   overlap; stdio keeps one permit. Excess calls are `busy`, and a tool panic
   no longer poisons the cache.
   `src/cite.rs` precharges whole-batch read/SHA byte/call budgets, including repeated
-  citations and relocation; failures return no partial states. See the
+  citations and relocation; failures return no partial states. ADR 23 allows
+  exact byte-run reuse within a single relocation scan. A fixed table suggests
+  earlier offsets; at most two file lengths of byte comparisons prove equality
+  before falling back to charged SHA. Matching offsets still count separately. See the
   [OD-3.5 audit](audit_session-2026-11-10-od35-input-work-budgets.md).
   No TTL, parallel retrieval stack or memory
   reservation framework is selected; counters do not prove RSS/latency bounds.

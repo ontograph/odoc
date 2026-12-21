@@ -73,6 +73,39 @@ else:
         self.assertFalse(list(self.destination.parent.glob('ontodoc.bak-*')))
         self.assertIn('/releases/latest', (self.root / 'requests').read_text())
 
+    def test_identical_non_executable_is_replaced_and_backed_up(self):
+        self.invoke('--version', '0.1.2')
+        self.destination.chmod(0o644)
+        self.invoke('--version', '0.1.2')
+        self.assertTrue(os.access(self.destination, os.X_OK))
+        self.assertEqual(subprocess.check_output([self.destination, '--version'], text=True),
+                         'ontodoc 0.1.2\n')
+        backup, = self.destination.parent.glob('ontodoc.bak-*')
+        self.assertEqual(backup.read_bytes(), self.destination.read_bytes())
+        self.assertFalse(os.access(backup, os.X_OK))
+
+    def test_identical_non_executable_symlink_target_is_untouched(self):
+        self.invoke('--version', '0.1.2')
+        target = self.destination.rename(self.root / 'target')
+        target.chmod(0o644)
+        self.destination.symlink_to(target)
+        self.invoke('--version', '0.1.2')
+        self.assertFalse(self.destination.is_symlink())
+        self.assertTrue(os.access(self.destination, os.X_OK))
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(target.read_bytes(), self.destination.read_bytes())
+        backup, = self.destination.parent.glob('ontodoc.bak-*')
+        self.assertEqual(backup.readlink(), target)
+
+    def test_unusable_staged_binary_preserves_previous_installation(self):
+        self.destination.parent.mkdir(parents=True)
+        self.destination.write_text('previous')
+        self.script('install', '#!/bin/sh\ncp "$3" "$4"\nchmod 644 "$4"\n')
+        result = self.invoke('--version', '0.1.2', success=False)
+        self.assertIn('executable', result.stderr)
+        self.assertEqual(self.destination.read_text(), 'previous')
+        self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
+
     def test_custom_directory_with_spaces(self):
         target = self.root / 'custom bin'
         self.invoke('--version', '0.1.2', '--bin-dir', str(target))

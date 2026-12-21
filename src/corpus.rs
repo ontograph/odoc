@@ -237,6 +237,10 @@ impl RootedCorpus {
         &self.root
     }
 
+    pub(crate) fn publication_root(&self) -> Result<OwnedFd, CorpusError> {
+        self.open_dir(Path::new(""))
+    }
+
     fn open_relative(&self, path: &Path, flags: OFlags) -> Result<OwnedFd, CorpusError> {
         normal_relative(path)?;
         self.resolve(path, flags)

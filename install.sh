@@ -84,18 +84,27 @@ printf '%s  %s\n' "$expected" "$work/$asset" | sha256sum --check --status - || {
 # Extract only the binary to stdout, so archive paths cannot write outside work.
 tar -xzOf "$work/$asset" "ontodoc-$release/bin/ontodoc" > "$work/ontodoc"
 chmod 755 "$work/ontodoc"
-[ "$("$work/ontodoc" --version)" = "ontodoc $release" ] || {
+version_matches() {
+    actual=$("$1" --version) && [ "$actual" = "ontodoc $release" ]
+}
+version_matches "$work/ontodoc" || {
     printf '%s\n' 'Downloaded binary version does not match the release.' >&2; exit 1;
 }
 mkdir -p -- "$bin_dir"
 destination=$bin_dir/ontodoc
 [ ! -d "$destination" ] || { printf 'Refusing directory: %s\n' "$destination" >&2; exit 1; }
-if [ -e "$destination" ] && cmp -s "$work/ontodoc" "$destination"; then
+if [ -f "$destination" ] && [ -x "$destination" ] &&
+    cmp -s "$work/ontodoc" "$destination" && version_matches "$destination"; then
     printf 'OntoDoc %s is already installed at %s\n' "$release" "$destination"
     exit 0
 fi
 next=$(mktemp "$bin_dir/.ontodoc.XXXXXX")
 install -m 755 "$work/ontodoc" "$next"
+# Check executability on the destination filesystem before replacing anything.
+if [ ! -x "$next" ] || ! cmp -s "$work/ontodoc" "$next" || ! version_matches "$next"; then
+    printf 'Staged binary is not an executable copy of OntoDoc %s.\n' "$release" >&2
+    exit 1
+fi
 if [ -e "$destination" ] || [ -L "$destination" ]; then
     backup=$destination.bak-$(date +%Y%m%d%H%M%S)-$$
     cp -P -- "$destination" "$backup"

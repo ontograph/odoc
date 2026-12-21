@@ -98,7 +98,9 @@ pub struct OntoDocServer {
     auto_index: Option<Arc<AutoIndex>>,
     #[cfg(test)]
     work_counts: Arc<WorkCounts>,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
+    /// Set only on the request-local clone used by the tool router.
+    request_id: Option<rmcp::model::RequestId>,
 }
 
 #[cfg(test)]
@@ -200,6 +202,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for BoundedInput<R> {
 fn to_mcp(e: AppError) -> ErrorData {
     let data = Some(serde_json::json!({ "error": e.kind() }));
     match e {
+        AppError::ResponseTooLarge => response_cap_error(),
         AppError::InvalidArgument(m) => ErrorData::invalid_params(m, data),
         AppError::NotFound(m) => ErrorData::resource_not_found(m, data),
         e => ErrorData::internal_error(e.public_message(), data),
@@ -249,22 +252,32 @@ fn validate_tool_arguments(request: &rmcp::model::CallToolRequestParams) -> Resu
     Ok(())
 }
 
-fn structured<T: Bounded>(value: Result<T, AppError>) -> Result<CallToolResult, ErrorData> {
+fn structured<T: Bounded>(
+    value: Result<T, AppError>,
+    id: Option<rmcp::model::RequestId>,
+) -> Result<CallToolResult, ErrorData> {
     let mut value = value.map_err(to_mcp)?;
-    // Both copies when the complete result fits; the transport checks the
-    // final envelope and ID as well, so a near-boundary result may be refused.
+    // Measure the native envelope once, not once per candidate in shrink().
+    // The placeholder serializes to `null`; reserve LF on both transports.
+    let envelope = rmcp::model::JsonRpcResponse {
+        jsonrpc: rmcp::model::JsonRpcVersion2_0,
+        id: id.unwrap_or(rmcp::model::RequestId::Number(0)),
+        result: (),
+    };
+    let overhead = serde_json::to_vec(&envelope).map_err(to_mcp_json)?.len() - b"null".len();
+    let limit = (MAX_RESPONSE_BYTES - 1).saturating_sub(overhead);
     let result = CallToolResult::structured(serde_json::to_value(&value).map_err(to_mcp_json)?);
-    if fits_json(&result, MAX_RESPONSE_BYTES) {
+    if fits_json(&result, limit) {
         return Ok(result);
     }
     // ADR revision 21: drop `structuredContent` before withholding any text.
     loop {
         let result = text_only(&value).map_err(to_mcp_json)?;
-        if fits_json(&result, MAX_RESPONSE_BYTES) {
+        if fits_json(&result, limit) {
             return Ok(result);
         }
         value
-            .shrink(|candidate| Ok(fits_json(&text_only(candidate)?, MAX_RESPONSE_BYTES)))
+            .shrink(|candidate| Ok(fits_json(&text_only(candidate)?, limit)))
             .map_err(to_mcp)?;
     }
 }
@@ -286,14 +299,15 @@ pub(crate) fn fits_json(value: &impl Serialize, limit: usize) -> bool {
     crate::cli::json_fits(value, limit).unwrap_or(false)
 }
 
-pub(crate) fn cap_error(id: Option<rmcp::model::RequestId>) -> TxJsonRpcMessage<RoleServer> {
-    JsonRpcMessage::error(
-        ErrorData::internal_error(
-            "Response exceeds the byte limit",
-            Some(serde_json::json!({ "error": "cap_exceeded" })),
-        ),
-        id,
+fn response_cap_error() -> ErrorData {
+    ErrorData::internal_error(
+        "Response exceeds the byte limit",
+        Some(serde_json::json!({ "error": "cap_exceeded" })),
     )
+}
+
+pub(crate) fn cap_error(id: Option<rmcp::model::RequestId>) -> TxJsonRpcMessage<RoleServer> {
+    JsonRpcMessage::error(response_cap_error(), id)
 }
 
 /// Final stdio boundary; rmcp still owns framing and protocol handling.
@@ -444,7 +458,8 @@ impl OntoDocServer {
             auto_index: None,
             #[cfg(test)]
             work_counts: Arc::new(WorkCounts::default()),
-            tool_router: Self::tool_router(),
+            tool_router: Arc::new(Self::tool_router()),
+            request_id: None,
         }
     }
 
@@ -474,6 +489,7 @@ impl OntoDocServer {
         let app = self.app.clone();
         let slot = self.index.clone();
         let auto = self.auto_index.clone();
+        let request_id = self.request_id.clone();
         #[cfg(test)]
         let counts = self.work_counts.clone();
         #[cfg(test)]
@@ -525,7 +541,7 @@ impl OntoDocServer {
                 }
                 index
             };
-            structured(f(&app, &index))
+            structured(f(&app, &index), request_id)
         })
         .await
         .map_err(|_| to_mcp(AppError::Internal))?
@@ -644,7 +660,12 @@ impl ServerHandler for OntoDocServer {
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         validate_tool_arguments(&request).map_err(to_mcp)?;
-        let context = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        // Share the corpus, permits and router, never an ID between requests.
+        let scoped = Self {
+            request_id: Some(context.id.clone()),
+            ..self.clone()
+        };
+        let context = rmcp::handler::server::tool::ToolCallContext::new(&scoped, request, context);
         self.tool_router.call(context).await
     }
 
@@ -843,20 +864,20 @@ mod tests {
             r
         };
         let text = |r: &CallToolResult| r.content[0].as_text().unwrap().text.clone();
-        let both = structured(Ok(read(10))).unwrap();
+        let both = structured(Ok(read(10)), None).unwrap();
         assert_eq!(
             both.structured_content.as_ref().unwrap().to_string(),
             text(&both)
         );
         // Each copy fits alone (~70 KB); both together exceed 128 KiB.
-        let once = structured(Ok(read(70_000))).unwrap();
+        let once = structured(Ok(read(70_000)), None).unwrap();
         assert!(once.structured_content.is_none());
         let body: serde_json::Value = serde_json::from_str(&text(&once)).unwrap();
         assert_eq!(body["truncated"], false);
         assert_eq!(body["text"].as_str().unwrap().len(), 70_000);
         assert!(fits_json(&once, MAX_RESPONSE_BYTES));
         // Above one copy's room, the text-only result is truncated as before.
-        let cut = structured(Ok(read(200_000))).unwrap();
+        let cut = structured(Ok(read(200_000)), None).unwrap();
         assert!(cut.structured_content.is_none());
         let body: serde_json::Value = serde_json::from_str(&text(&cut)).unwrap();
         assert_eq!(body["truncated"], true);
@@ -1346,6 +1367,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_global_and_per_corpus_permits_refuse_then_restore() {
+        use crate::http::{CORPUS_WORK_PERMITS, GLOBAL_WORK_PERMITS};
+        use std::time::Duration;
+
+        let share = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            let root = share.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("doc.md"), name).unwrap();
+            App::new(&root).index().unwrap();
+        }
+        let global = Arc::new(Semaphore::new(GLOBAL_WORK_PERMITS));
+        let registry =
+            Registry::discover_with(share.path(), CORPUS_WORK_PERMITS, Some(global.clone()))
+                .unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|name| registry.get(name).unwrap());
+
+        // Signal only after both permits and the snapshot are in the worker.
+        // Dropping the release sender also unblocks the worker on test failure.
+        let hold = |server: &OntoDocServer| {
+            let server = server.clone();
+            async move {
+                let (entered, ready) = tokio::sync::oneshot::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                let job = tokio::spawn(async move {
+                    server
+                        .blocking::<crate::cli::StatusResponse, _>(move |app, index| {
+                            entered.send(()).map_err(|_| AppError::Internal)?;
+                            gate.recv_timeout(Duration::from_secs(15))
+                                .map_err(|_| AppError::Internal)?;
+                            app.status(index)
+                        })
+                        .await
+                });
+                ready.await.unwrap();
+                (release, job)
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (release, first) = hold(a).await;
+            let second = hold(a).await;
+            assert_eq!(global.available_permits(), 2);
+            assert_eq!(a.admission.available_permits(), 0);
+            let busy = to_mcp(AppError::Busy);
+            assert_eq!(
+                a.status(Parameters(StatusRequest {})).await.unwrap_err(),
+                busy
+            );
+            assert_eq!(a.work_counts.snapshot(), [2, 2, 1]);
+            b.status(Parameters(StatusRequest {})).await.unwrap();
+            assert_eq!(b.work_counts.snapshot(), [1, 1, 1]);
+            assert_eq!(global.available_permits(), 2);
+
+            let remaining = [second, hold(b).await, hold(b).await];
+            assert_eq!(global.available_permits(), 0);
+            assert_eq!(b.admission.available_permits(), 0);
+            assert_eq!(
+                c.status(Parameters(StatusRequest {})).await.unwrap_err(),
+                busy
+            );
+            assert_eq!(c.admission.available_permits(), 2);
+            assert_eq!(c.work_counts.snapshot(), [0; 3]);
+
+            release.send(()).unwrap();
+            first.await.unwrap().unwrap();
+            assert_eq!(global.available_permits(), 1);
+            c.status(Parameters(StatusRequest {})).await.unwrap();
+            assert_eq!(c.work_counts.snapshot(), [1, 1, 1]);
+            for (release, job) in remaining {
+                release.send(()).unwrap();
+                job.await.unwrap().unwrap();
+            }
+            assert_eq!(global.available_permits(), 4);
+            for server in [a, b, c] {
+                assert_eq!(server.admission.available_permits(), 2);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn admitted_calls_overlap_on_one_snapshot_and_excess_is_busy() {
         let root = tempfile::tempdir().unwrap();
         App::new(root.path()).index().unwrap();
@@ -1463,6 +1566,51 @@ mod tests {
             .unwrap();
         file.try_lock().unwrap();
         file
+    }
+
+    #[tokio::test]
+    async fn publication_root_stays_with_server_after_directory_replacement() {
+        use std::fs;
+
+        for existing in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("docs");
+            let moved = tmp.path().join("moved");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("a.md"), "# A\n\noriginal\n").unwrap();
+            let server = OntoDocServer::with_auto_index(&root);
+            if existing {
+                server.status(Parameters(StatusRequest {})).await.unwrap();
+            }
+            fs::rename(&root, &moved).unwrap();
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("a.md"), "# B\n\nreplacement\n").unwrap();
+            let replacement = App::new(&root);
+            let before = replacement.index().unwrap().generation_id;
+            let history = fs::read(root.join(".ontodoc/HISTORY")).unwrap();
+            fs::write(moved.join("a.md"), "# A\n\nupdated\n").unwrap();
+            let result = server.status(Parameters(StatusRequest {})).await;
+            assert_eq!(replacement.current_id().unwrap(), before);
+            assert_eq!(fs::read(root.join(".ontodoc/HISTORY")).unwrap(), history);
+            assert_eq!(
+                fs::read_dir(root.join(".ontodoc/generations"))
+                    .unwrap()
+                    .count(),
+                1
+            );
+            let response = status_json(result.unwrap());
+            assert_eq!(response["fresh"], true);
+            assert_eq!(
+                response["generation_id"],
+                App::new(&moved).current_id().unwrap()
+            );
+            for (path, term) in [(&root, "replacement"), (&moved, "updated")] {
+                let app = App::new(path);
+                let index = app.load_index().unwrap();
+                assert!(index.generation.documents[0].text.contains(term));
+                assert!(app.status(&index).unwrap().fresh);
+            }
+        }
     }
 
     #[tokio::test]

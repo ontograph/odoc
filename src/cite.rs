@@ -253,14 +253,42 @@ fn verify_bytes_with<E>(
     if len == 0 || len > bytes.len() {
         return Ok(CitationState::Stale);
     }
+    // The last start with the same first byte is only a hint. Bound even
+    // unsuccessful comparisons; after that, use the normal charged SHA path.
+    let mut previous = [usize::MAX; 256];
+    let mut comparisons = bytes.len().saturating_mul(2);
     let mut found = None;
-    for start in 0..=bytes.len() - len {
+    let mut start = 0;
+    while start <= bytes.len() - len {
+        let prior = std::mem::replace(&mut previous[usize::from(bytes[start])], start);
+        if prior < start && comparisons >= len {
+            let mut equal = 0;
+            for (a, b) in bytes[start..].iter().zip(&bytes[prior..]).take(comparisons) {
+                comparisons -= 1;
+                if a != b {
+                    break;
+                }
+                equal += 1;
+            }
+            if equal >= len {
+                // Every covered window equals one strictly earlier. Even if
+                // the ranges overlap, following that shift reaches a checked
+                // start. A match in the copied prefix therefore occurs twice.
+                let windows = equal - len + 1;
+                if found.is_some_and(|at| (prior..prior + windows).contains(&at)) {
+                    return Ok(CitationState::Stale);
+                }
+                start += windows;
+                continue;
+            }
+        }
         if hash_at(start)?.as_deref() == Some(citation.sha256.as_str()) {
             if found.is_some() {
                 return Ok(CitationState::Stale);
             }
             found = Some(start);
         }
+        start += 1;
     }
     Ok(match found {
         Some(start) => {
@@ -728,6 +756,121 @@ mod tests {
         // Original "ab", candidate "ab", candidate "bc": 3 calls, 6 bytes.
         assert_eq!(budget.hash_calls, 1_000_000 - 3);
         assert_eq!(budget.hash_bytes, (128 << 20) - 6);
+    }
+
+    #[test]
+    fn relocation_reuses_only_proven_ranges() {
+        let (_, _, mut citation) = setup();
+        citation.byte_start = 0;
+        citation.byte_end = 4;
+        citation.sha256 = sha256_hex(b"abab");
+        // After the original mismatch, hash !aba, abab and baba. The next
+        // abab overlaps the first match and is still a second occurrence.
+        let mut budget = VerifyBudget {
+            hash_calls: 4,
+            hash_bytes: 16,
+            ..VerifyBudget::default()
+        };
+        let result = verify_bytes_with(b"!abababab", &citation, |slice| {
+            budget.charge_hash(slice)?;
+            Ok::<_, CorpusError>(sha256_hex(slice))
+        });
+        assert_eq!(result.unwrap(), CitationState::Stale);
+        assert_eq!((budget.hash_calls, budget.hash_bytes), (0, 0));
+
+        // A near match after a long run still needs its own charged SHA.
+        citation.sha256 = sha256_hex(b"aaab");
+        let mut calls = 0;
+        let result = verify_bytes_with(b"aaaaaaaaab", &citation, |slice| {
+            calls += 1;
+            Ok::<_, std::convert::Infallible>(sha256_hex(slice))
+        });
+        assert!(matches!(result, Ok(CitationState::Moved { span }) if span.byte_start == 6));
+        assert_eq!(calls, 3); // original, first aaaa, final aaab
+    }
+
+    #[test]
+    fn repeated_windows_do_not_share_work_across_reads() {
+        let (_, generation, citation) = setup();
+        let mut budget = VerifyBudget {
+            hash_calls: 3,
+            ..VerifyBudget::default()
+        };
+        let mut reads = 0;
+        let result = verify_with(
+            &generation,
+            &[citation.clone(), citation],
+            CAP,
+            &mut budget,
+            |_, _| {
+                reads += 1;
+                Ok(vec![b'x'; 256])
+            },
+        );
+        // Each read requires the original and the first relocated span.
+        assert_eq!(reads, 2);
+        assert_eq!(budget.hash_calls, 0);
+        assert!(matches!(
+            result,
+            Err(VerifyError::Filesystem(CorpusError::CaptureBudget(_)))
+        ));
+    }
+
+    #[test]
+    fn repeated_windows_match_exhaustive_scan() {
+        let (_, _, mut citation) = setup();
+        citation.byte_start = 0;
+        // Every eight-byte binary file and every one- to four-byte needle.
+        for len in 1..=4 {
+            citation.byte_end = len;
+            for bits in 0..1_u8 << len {
+                let needle = (0..len).map(|i| (bits >> i) & 1).collect::<Vec<_>>();
+                citation.sha256 = sha256_hex(&needle);
+                for file in 0..=u8::MAX {
+                    let bytes = (0..8).map(|i| (file >> i) & 1).collect::<Vec<_>>();
+                    let mut hits = bytes.windows(len).enumerate().filter(|(_, w)| *w == needle);
+                    let expected = match (hits.next(), hits.next()) {
+                        (Some((0, _)), _) => CitationState::Valid,
+                        (Some((at, _)), None) => CitationState::Moved {
+                            span: SpanRecord {
+                                byte_start: at,
+                                byte_end: at + len,
+                                line_start: 1,
+                                line_end: 1,
+                            },
+                        },
+                        _ => CitationState::Stale,
+                    };
+                    assert_eq!(
+                        verify_bytes(&bytes, &citation),
+                        expected,
+                        "{bytes:?} {needle:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proof_exhaustion_falls_back_to_charged_hashes() {
+        let (_, _, mut citation) = setup();
+        citation.byte_start = 0;
+        citation.byte_end = 5;
+        citation.sha256 = sha256_hex(b"zzzzz");
+        // Near misses consume 64 comparisons. Of 72 available, the final
+        // eight prove only four windows at 25..29, not the remaining three.
+        let bytes = b"aaaaabaaaaacaaaaadaaaaaeaaaaaaaaaaaa";
+        let mut budget = VerifyBudget {
+            hash_calls: 28, // original + 32 windows - 4 reused - 1 short
+            ..VerifyBudget::default()
+        };
+        let result = verify_bytes_with(bytes, &citation, |slice| {
+            budget.charge_hash(slice)?;
+            Ok::<_, CorpusError>(sha256_hex(slice))
+        });
+        assert!(matches!(result, Err(CorpusError::CaptureBudget(_))));
+        assert_eq!(budget.hash_calls, 0);
+        assert_eq!(verify_bytes(bytes, &citation), CitationState::Stale);
     }
 
     #[test]

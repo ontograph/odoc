@@ -1,16 +1,33 @@
-# Deploy OntoDoc behind an authenticated TLS ingress
+# Local operation and recovery
 
-**Untested deployment example.** The service contracts below were checked against source, but this systemd/nginx configuration has not been installed or exercised end to end. No nginx or Caddy executable was found on the preparation host. Validate the configuration and acceptance checks on the target before exposing it to users. Capacity and latency observations are recorded in the [release plan](RELEASE_0.1.0_PLAN.md); no latency acceptance target or capacity verdict was assigned.
+**Supported scope:** stdio and loopback HTTP only. Use a trusted host: the listener does not authenticate local clients. Anyone who can reach it can read every exposed corpus. Do not forward the port or expose it remotely.
 
-The corrected candidate restores typed MCP overflow errors with the same request ID and byte threshold as stdio. IDs too large even for that error are refused before dispatch. Current regression tests cover large ASCII and escaped IDs. The preserved measured binary still has the original plain-HTTP-500 defect; do not confuse its hash with the corrected package. Publication decisions remain in the [release plan](RELEASE_0.1.0_PLAN.md).
+## Local recovery and rollback
+
+Before a planned restart, run `ontodoc --root <corpus> status` in a **separate process** for each indexed corpus. Check for success, the intended generation ID and expected freshness. A warm listener can report `fresh: true` using its immutable in-memory snapshot despite damage to that same generation on disk. A successful independent load is a point-in-time check, not a future guarantee.
+
+1. If load fails, suspend the restart and diagnose the error. A stale source, missing index, permission error or invalid pointer is not evidence of a corrupt generation. Never use these steps on pinned evaluation stores.
+2. For a confirmed corrupt generation, stop the affected service and all publishers. Check the corpus path and read its `.ontodoc/CURRENT`. Require a single 64-character lowercase hex ID matching the refused directory. Stop on any ambiguity or symlink. Move **only** that `.ontodoc/generations/<id>` directory into protected quarantine outside the share. Keep `CURRENT`, `HISTORY`, other generations and sibling stores. Do not edit artifacts in place.
+3. With the expected source revision in place, run `ontodoc --root <corpus> index`, then the independent status check. If either fails, keep the service stopped and retain evidence. Restart only after the intended generation loads and is fresh. Check each endpoint, read a known passage and verify its newly returned citation.
+4. To roll back, stop the service and publishers, restore the known-good **source** revision and repeat step 3 against its expected ID. Do not rewrite pointers or delete the newer generation. Reacquire citations after any generation change. Check the other corpora independently.
+
+## Remote ingress example (unsupported)
+
+**Untested deployment example.** The service contracts below were checked against source, but this systemd/nginx configuration has not been installed or exercised end to end. The [G10 protocol](CAPACITY.md) measures the loopback backend on synthetic corpora without TLS or a proxy; it does not validate this example.
+
+Current HTTP and stdio regression tests check bounded MCP overflow replies, including the original request ID when it fits. IDs too large even for a refusal are rejected before tool dispatch.
 
 OntoDoc serves native MCP clients through a loopback HTTP/1.1 backend. The operator supplies TLS and authentication at the ingress; every authenticated user can read every exposed corpus. There is no document-level authorization. Indexing remains a separate trusted CLI action.
+
+## Source for remote users
+
+For a modified version of the AGPL-3.0-only standalone package, prominently offer every remote user access to its Corresponding Source at no charge over the network ([section 13](../LICENSE)). Provide the offer where MCP users will see it, for example in the client connection instructions. Check the download as an ordinary user and match it to the deployed build, including local changes and required build and installation scripts. A link to an unrelated release or a moving branch is not enough. Keep credentials and corpus data out of source downloads. Earlier MIT releases retain their terms.
 
 ## Files and accounts
 
 This example uses `/opt/ontodoc/bin/ontodoc`, `/srv/ontodoc/docs_share`, a dedicated unprivileged service account named `ontodoc`, and nginx on the same host. Provision these paths and the account through the host's normal administration process. The binary must be executable by the service account. Grant that account read/traverse access to each corpus and its `.ontodoc` store; reserve write access for the trusted publisher. Do not place secrets or unrelated private documents under these roots.
 
-The preserved 0.1.0 binary targets native Linux x86_64 GNU with glibc 2.39 or newer, Linux 5.6 or newer (`openat2`), and libgcc_s. Source builds use Rust 1.95.0. Verify the release package's `SHA256SUMS` before installing it.
+The Linux binary targets x86_64 GNU with glibc 2.39 or newer, Linux 5.6 or newer (`openat2`), and libgcc_s. Source builds use Rust 1.95.0. Obtain the archive from a trusted source and check `SHA256SUMS` before installing it.
 
 Index each intended corpus explicitly as its trusted publisher before starting the service:
 
@@ -123,4 +140,4 @@ These checks are required deployment work and have **not** been run for this gui
 
 Treat successful configuration parsing as syntax evidence only. TLS, authentication, encoded routing, tool parity, overload and drain require end-to-end validation before describing this deployment as tested.
 
-Source contracts: `src/mcp.rs` registry and work permits, `src/http.rs` routing/transport/limits, `src/main.rs` signal handling, and [ADR revision 10](../.memory-bank/ADR_ONTODOC_SERVICE.md#http-0-exposure-and-numeric-contracts-accepted-revision-10). See the [release plan](RELEASE_0.1.0_PLAN.md) for candidate identity, capacity evidence and publication gates.
+Source contracts: `src/mcp.rs` registry and work permits, `src/http.rs` routing/transport/limits, `src/main.rs` signal handling, and [ADR revision 10](../.memory-bank/ADR_ONTODOC_SERVICE.md#http-0-exposure-and-numeric-contracts-accepted-revision-10). See the [0.2.0 packaging recipe](RELEASE_0.2.0_PLAN.md) for package identity and publication gates.

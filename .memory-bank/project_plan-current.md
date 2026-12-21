@@ -5,6 +5,10 @@ type: project
 
 # Current Project Status
 
+2026-12-20: Typed verifier and [offline 0.2.0 refresh](audit_session-2026-12-20-followups.md#offline-refresh) done after B16. Original candidate preserved. Local rehearsal only.
+
+2026-12-21: [Gap remediation](../docs/GAP_REMEDIATION_PLAN.md) — 16 DONE, 2 decision holds. The original G10 failed; the [post-fix local G10 rerun](audit_session-2026-12-21-g10-revalidation.md) passed on the pinned synthetic workload. G15 remains synthetic only. The owner requested public 0.2.0 preparation; the [release recipe](../docs/RELEASE_0.2.0_PLAN.md) retains archive identity and publication gates. No shared deployment or retrieval-quality claim.
+
 The [OntoIndex ideas plan](../docs/ONTOINDEX_IDEAS_PLAN.md) completed all five tasks: ADR19 generation checks and tested recovery, calibrated link census, synthetic capacity measurement and operator documentation. [Execution evidence](audit_session-2026-11-14-ontoindex-ideas.md) records passing Rust validation and unchanged pinned store IDs; [capacity evidence](audit_session-2026-11-14-ontoindex-ideas-capacity.md) retains all refusals and limits. Release and evaluation gates remain unchanged.
 
 The [donor follow-up review](../docs/DONOR_REVIEW_PLAN.md) completed DR-1 documentation and evidence repairs after GPT source review found no runtime blocker. Original donor tasks stay closed; ranking, calibration, release and evaluation gates are unchanged.

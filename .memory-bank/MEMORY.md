@@ -8,17 +8,18 @@ Active-only project router. Keep at or below 100 lines. Closed plans live under
 - [Current project status](project_plan-current.md) - in-progress plan and next task.
 - [Pending tasks](project_pending-tasks.md) - waiting and blocked work.
 - [Architecture](project_architecture.md) - owners and change-home rules.
-- [Service ADR](ADR_ONTODOC_SERVICE.md) - accepted service contracts through revision 21 (implemented).
+- [Service ADR](ADR_ONTODOC_SERVICE.md) - through revision 23: `verify` may reuse exact relocation matches within one read; `status` reports corpus freshness.
 - [Evidence/diagnostics ADR](ADR_ONTODOC_EVIDENCE_DIAGNOSTICS.md) - proposed existing-tool extensions and trusted CLI diagnostics; not accepted or implemented.
 - [Hybrid retrieval](ADR_ONTODOC_HYBRID_RETRIEVAL.md) - proposed rev 3; [plan](../docs/HYBRID_RETRIEVAL_PLAN.md) blocked after stage 0.
 - [Retrieval research](ADR_ONTODOC_RETRIEVAL_RESEARCH.md) - rev 4; [plan](../docs/RETRIEVAL_RESEARCH_PLAN.md) closed: step 1 met no threshold; [audit](audit_session-2026-11-16-retrieval-research.md).
 - [Agentic retrieval](ADR_ONTODOC_AGENTIC_RETRIEVAL.md) - proposed bounded client policy and evaluation; no implementation approval.
+- [Accounting-memory evidence patterns](ADR_ONTODOC_ACCOUNTANT_IDEAS.md) - proposed reuse of evidence gating and functional scenarios; no memory model or contract change.
 - [Agent rules](../AGENTS.md) - repository-wide instructions.
 
 ## Active Plans
 
 - [OntoDoc implementation plan](ONTODOC_IMPLEMENTATION_PLAN.md) - closed, 74 done. REL-6 closed 2026-11-15 as a local install of the corrected 0.1.0 (`~/.local/opt/ontodoc-0.1.0`, symlink `ontodoc-0.1.0`), with no public release; [local release audit](audit_session-2026-11-15-local-release.md). Original artifacts and custody are preserved.
-- [Refactoring plan](../docs/REFACTORING_PLAN.md) - closed, 5 DONE: `section_ranking` removed, `eval misses` pinned and moved to `eval::sweep`; [audit](audit_session-2026-11-15-refactoring.md).
+- [Refactoring plan](../docs/REFACTORING_PLAN.md) - revision 3 closed, 7 DONE including RF-5 and RF-CLOSE2; [audit](audit_session-2026-11-15-refactoring.md).
 
 
 ## Recent Evidence
