@@ -261,6 +261,8 @@ Separate from G09 and the historical inventory. Owner selected tasks 1 and 2, in
 
 ## What the evidence covers
 
+2026-12-21 owner decision for 0.2.0: the [publication recipe](RELEASE_0.2.0_PLAN.md#publish) supersedes the two publication gates recorded in the historical G09 card. A separate checksum authority and a configured private reporting channel are not required. Keep the clean-commit package checks, local receipt pin, smoke and rollback. This does not reopen G09 or change any other card.
+
 - Local follow-up complete: [G09 rehearsal](RELEASE_0.2.0_PLAN.md), [G15 proposal](GRAPHRAG_REVIEW_PLAN.md#gr-5-descriptive-protocol-proposal-g15-2026-12-20) and the [original G10 measurement](../.memory-bank/audit_session-2026-12-19-capacity.md), which failed. The separately approved [post-fix G10 rerun](../.memory-bank/audit_session-2026-12-21-g10-revalidation.md) passed on its pinned local build and workload. The original task record is unchanged.
 - Implemented: publication binding (G01), prospective licence metadata (G02), ID admission (G03), wire fallback (G04), installer correction (G05), early expansion bounds (G12). G06 documents the existing citation-only contract; it adds no scan.
 - Measured only on synthetic fixtures: G07 visible support, G08 section projection and G12 process RSS. These establish neither retrieval quality nor sustained capacity.

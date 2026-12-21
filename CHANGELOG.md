@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — release candidate
+## 0.2.0 — 2026-12-21
 
 The standalone package is now AGPL-3.0-only. Previously published MIT releases, the separate Apache 2.0 snapshot and third-party notices are unchanged.
 

@@ -26,7 +26,7 @@ ontodoc --version
 The script checks the archive against the checksums downloaded from the same GitHub release before running or installing its binary. This detects a mismatch; it is not independent authentication of the archive. The script installs to `~/.local/bin/ontodoc`, backs up an existing binary or symlink before replacement, and needs no `sudo`. Inspect the downloaded script before running it. Use a destination directory and parent paths writable only by trusted users. Pin a published version or choose a writable absolute directory:
 
 ```sh
-sh install.sh --version 0.1.2 --bin-dir "$HOME/.local/bin"
+sh install.sh --version 0.2.0 --bin-dir "$HOME/.local/bin"
 ```
 
 You can also install directly with `curl -fsSL https://raw.githubusercontent.com/ontograph/odoc/main/install.sh | sh`. To remove an installation, remove its `ontodoc` binary; backups named `ontodoc.bak-*` remain available for rollback. The installer supports Linux x86_64 GNU only.
