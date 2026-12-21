@@ -9,7 +9,7 @@ type: project
 
 2026-12-20 local follow-ups: L1, JSON checker and B16 exact reuse done. [Recovery evidence](audit_session-2026-12-20-followups.md) does not replace the G10 series.
 
-2026-12-21: The [gap tracker](../docs/GAP_REMEDIATION_PLAN.md) has 16 DONE, 2 decision holds. G14 deferred, G16 parked. The [post-fix G10 rerun](audit_session-2026-12-21-g10-revalidation.md) passed; the original failure is preserved. GR-5 still needs separate approval. The owner authorized 0.2.0 publication without a separate checksum authority or a configured private reporting channel. The [release recipe](../docs/RELEASE_0.2.0_PLAN.md) still requires a clean public commit, matching package, local receipt pin and smoke/rollback. No evaluation payloads, remote deployment or model downloads. Earlier release decisions below are historical.
+2026-12-21: The [gap tracker](../docs/GAP_REMEDIATION_PLAN.md) has 16 DONE, 2 decision holds. G14 deferred, G16 parked. The [post-fix G10 rerun](audit_session-2026-12-21-g10-revalidation.md) passed; the original failure is preserved. GR-5 still needs separate approval. [0.2.0 publication is complete](audit_session-2026-12-21-release-policy.md#published-020). No evaluation payloads, remote deployment or model downloads. Earlier release decisions below are historical.
 
 The [historical 0.1.2 distribution task](../docs/PUBLIC_RELEASE_PLAN.md) is complete: the 0.1.2 release, README and GitHub installer were published at `ontograph/odoc`. Both anonymous install forms and CLI/five-tool smoke passed; see the [0.1.2 audit](audit_session-2026-11-17-public-release.md).
 
